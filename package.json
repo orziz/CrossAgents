@@ -17,7 +17,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/orziz/CrossAgents.git"
+    "url": "git+https://github.com/orziz/CrossAgents.git"
   },
   "homepage": "https://github.com/orziz/CrossAgents#readme",
   "bugs": {
@@ -27,10 +27,10 @@
     "node": ">=22.13.0"
   },
   "bin": {
-    "ca": "./bin/ca.mjs",
-    "cas": "./bin/ca.mjs",
-    "crossagents": "./bin/ca.mjs",
-    "ca-mcp": "./bin/ca-mcp.mjs"
+    "ca": "bin/ca.mjs",
+    "cas": "bin/ca.mjs",
+    "crossagents": "bin/ca.mjs",
+    "ca-mcp": "bin/ca-mcp.mjs"
   },
   "exports": {
     ".": "./src/hub.mjs",
