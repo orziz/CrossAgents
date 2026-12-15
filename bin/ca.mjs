@@ -194,12 +194,14 @@ async function main(args) {
 
   if (op === 'wake-bridge') {
     const [target, ...flags] = rest
-    if (target !== 'codex') throw new Error('Usage: ca wake-bridge codex [--cooldown SEC] [--dry-run]')
-    let cooldownSec = 30
+    if (target !== 'codex') throw new Error('Usage: ca wake-bridge codex [--cooldown SEC] [--idle-exit SEC] [--dry-run]')
+    let cooldownSec = 10
+    let idleExitSec = 0
     let codexBin = ''
     let dryRun = false
     for (let i = 0; i < flags.length; i++) {
       if (flags[i] === '--cooldown') cooldownSec = Number(flags[++i])
+      else if (flags[i] === '--idle-exit') idleExitSec = Number(flags[++i])
       else if (flags[i] === '--codex') codexBin = flags[++i]
       else if (flags[i] === '--dry-run') dryRun = true
     }
@@ -213,6 +215,7 @@ async function main(args) {
         root,
         codexBin,
         cooldownSec,
+        idleExitSec,
         dryRun,
         signal: controller.signal,
         onEvent: (ev) => console.log(JSON.stringify(ev)),
@@ -273,6 +276,13 @@ async function main(args) {
 
     if (session && !sid) sid = hub.register(process.env.CA_HOST || 'local', session)
     if (!sid) throw new Error('Set --sid, CA_SID, or --session first')
+    if (process.env.CODEX_THREAD_ID) {
+      const s = hub.get('SELECT host, meta FROM sessions WHERE id=? AND active=1', sid)
+      if (s?.host === 'codex') {
+        const cur = s.meta ? JSON.parse(s.meta) : {}
+        if (!cur.threadId) hub.setMeta(sid, { threadId: process.env.CODEX_THREAD_ID })
+      }
+    }
 
     const task = Number(x)
     const call = (a) => print(hub.call(sid, op, a))

@@ -1,6 +1,6 @@
 {
   "name": "crossagents",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Lightweight local multi-agent collaboration bus, DAG task board, write locks, Git worktrees, and non-blocking host adapters (Antigravity, Codex, Claude Code, MCP, CLI)",
   "license": "MIT",
   "author": "orziz",

@@ -181,3 +181,33 @@ test('same work key rejects changing dest recipient', (t) => {
   assert.equal(hub.call(coord, 'post', { ...base, dest: a }), t1)
   assert.throws(() => hub.call(coord, 'post', { ...base, dest: b }), /different scope/)
 })
+
+test('non-fyi send queues wake, fyi stays silent, inbox clears stale message wakes, and CODEX_THREAD_ID auto-binds', (t) => {
+  const { hub } = makeHub(t)
+  const prevTid = process.env.CODEX_THREAD_ID
+  process.env.CODEX_THREAD_ID = '01a27956-auto-bind-test'
+  t.after(() => {
+    if (prevTid === undefined) delete process.env.CODEX_THREAD_ID
+    else process.env.CODEX_THREAD_ID = prevTid
+  })
+
+  const agy = hub.join('agy')
+  const codex = hub.join('codex')
+  const snap = hub.snapshot()
+  const codexRow = snap.sessions.find((s) => s.id === codex)
+  assert.equal(codexRow.meta.threadId, '01a27956-auto-bind-test')
+
+  // FYI stays silent (no wake queued)
+  hub.call(agy, 'send', { to: [codex], text: 'Silent status note', priority: 'fyi' })
+  assert.equal(hub.all("SELECT * FROM wakes WHERE dest=? AND state='queued'", codex).length, 0)
+
+  // Normal send queues a wake automatically
+  hub.call(agy, 'send', { to: [codex], text: 'Please check architecture' })
+  assert.equal(hub.all("SELECT * FROM wakes WHERE dest=? AND state='queued'", codex).length, 1)
+
+  // Peek does NOT clear the wake; consuming inbox DOES clear message wakes
+  hub.call(codex, 'inbox', { peek: true })
+  assert.equal(hub.all("SELECT * FROM wakes WHERE dest=? AND state='queued'", codex).length, 1)
+  hub.call(codex, 'inbox')
+  assert.equal(hub.all("SELECT * FROM wakes WHERE dest=? AND state='queued'", codex).length, 0)
+})

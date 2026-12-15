@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, appen
 import { dirname, resolve, join } from 'node:path'
 import { setup, signalDesktop, bell } from './standby.mjs'
 import { install, notifyIdle } from './native.mjs'
+import { signalCodex } from './codex-wake.mjs'
 import { route, describe } from './route.mjs'
 
 const CORE_SCHEMA = `
@@ -179,7 +180,14 @@ export class Hub {
 
   join(host, meta = null) {
     const sid = randomBytes(8).toString('hex')
-    const metaJson = meta ? JSON.stringify(meta) : null
+    const inferred =
+      host === 'codex' && process.env.CODEX_THREAD_ID
+        ? { threadId: process.env.CODEX_THREAD_ID }
+        : (host === 'agy' || host === 'antigravity') && process.env.ANTIGRAVITY_CONVERSATION_ID
+          ? { conversationId: process.env.ANTIGRAVITY_CONVERSATION_ID }
+          : null
+    const mergedMeta = inferred || meta ? { ...(inferred || {}), ...(meta || {}) } : null
+    const metaJson = mergedMeta ? JSON.stringify(mergedMeta) : null
     this.run('INSERT INTO sessions(id, host, seen, active, meta) VALUES(?, ?, ?, 1, ?)', sid, text(host), Date.now() / 1000, metaJson)
     return sid
   }
@@ -221,8 +229,13 @@ export class Hub {
     check(args && typeof args === 'object' && !Array.isArray(args), 'Expected object')
     if (op === 'watch') return this.watch(sid, args)
     const result = this.transaction(sid, op, args)
-    if (op === 'ask') signalDesktop(this, result.recipients)
+    if (op === 'ask' || (op === 'send' && result?.priority !== 'fyi') || op === 'reply') {
+      signalDesktop(this, result.recipients)
+    }
     notifyIdle(this)
+    if (['ask', 'send', 'reply', 'post', 'submit', 'verify', 'resume', 'handoff', 'defer'].includes(op)) {
+      signalCodex(this)
+    }
     return result
   }
 
@@ -435,6 +448,17 @@ export class Hub {
         for (const dest of recipients) {
           this.run('INSERT INTO deliveries VALUES(?, ?)', dest, id)
           this.run('INSERT INTO receipts(message, recipient) VALUES(?, ?)', id, dest)
+          if (priority !== 'fyi' && dest !== sid) {
+            this.run(
+              `INSERT INTO wakes(dest, sender, task, state, at)
+               SELECT ?, ?, NULL, 'queued', unixepoch() WHERE NOT EXISTS
+               (SELECT 1 FROM wakes WHERE dest=? AND sender=? AND task IS NULL AND state='queued')`,
+              dest,
+              sid,
+              dest,
+              sid,
+            )
+          }
         }
         return { id, recipients, priority }
       }
@@ -448,6 +472,7 @@ export class Hub {
         if (!peek) {
           this.run('UPDATE receipts SET taken=? WHERE recipient=? AND taken IS NULL', now, sid)
           this.run('DELETE FROM deliveries WHERE recipient=?', sid)
+          this.run("UPDATE wakes SET state='delivered' WHERE dest=? AND task IS NULL AND state='queued'", sid)
         }
         return rows
       }

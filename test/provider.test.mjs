@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -67,6 +67,15 @@ test('codex-wake bridge detects idle/busy rollout and queues wake cleanly in dry
   const rollout = join(sessDir, '2026', '12', '15', `rollout-2026-12-15T10-00-00-${tid}.jsonl`)
   writeFileSync(rollout, JSON.stringify({ type: 'event_msg', payload: { type: 'task_started' } }) + '\n')
   assert.equal(isThreadBusy(tid, sessDir), true)
+  // Once task_complete is written, thread is immediately idle (no 12s stall)
+  writeFileSync(
+    rollout,
+    JSON.stringify({ type: 'event_msg', payload: { type: 'task_started' } }) +
+      '\n' +
+      JSON.stringify({ type: 'event_msg', payload: { type: 'task_complete' } }) +
+      '\n',
+  )
+  assert.equal(isThreadBusy(tid, sessDir), false)
 
   Hub.init(dir)
   const hub = new Hub(dir)
@@ -96,4 +105,46 @@ test('codex-wake bridge detects idle/busy rollout and queues wake cleanly in dry
   assert.equal(existsSync(join(dir, '.crossagents', 'codex-wake.pid')), false)
   const remaining = hub.all("SELECT state FROM wakes WHERE dest=? AND state='queued'", codexSid)
   assert.equal(remaining.length, 1)
+
+  // Real delivery against a mock codex binary acks the wake and auto-exits when idleExitSec elapses
+  const mockBin = join(dir, 'mock-codex.sh')
+  const outLog = join(dir, 'mock-codex.log')
+  writeFileSync(mockBin, `#!/bin/sh\necho "$@" >> "${outLog}"\n`, { mode: 0o755 })
+  chmodSync(mockBin, 0o755)
+  const realEvents = []
+  await runCodexWakeBridge({
+    root: dir,
+    codexBin: mockBin,
+    intervalMs: 60,
+    cooldownSec: 1,
+    idleExitSec: 0.15,
+    onEvent(ev) {
+      realEvents.push(ev)
+    },
+  })
+  assert.equal(realEvents.some((e) => e.type === 'queued' && !e.dryRun), true)
+  assert.equal(realEvents.some((e) => e.type === 'idle_exit'), true)
+  assert.match(readFileSync(outLog, 'utf8'), /queue --thread nonexistent-rollout-id --resume --message/)
+  assert.equal(hub.all("SELECT state FROM wakes WHERE dest=? AND state='queued'", codexSid).length, 0)
+  assert.equal(existsSync(join(dir, '.crossagents', 'codex-wake.pid')), false)
+
+  // Sandboxed/permission failure in auto-spawn mode exits fast and releases PID lock without consuming wake
+  hub.call(agySid, 'send', { to: [codexSid], text: 'Second ping while sandboxed' })
+  const epermBin = join(dir, 'mock-codex-eperm.sh')
+  writeFileSync(epermBin, '#!/bin/sh\necho "Error: Operation not permitted (os error 1)" >&2\nexit 1\n', { mode: 0o755 })
+  chmodSync(epermBin, 0o755)
+  const errEvents = []
+  await runCodexWakeBridge({
+    root: dir,
+    codexBin: epermBin,
+    intervalMs: 60,
+    cooldownSec: 1,
+    idleExitSec: 30,
+    onEvent(ev) {
+      errEvents.push(ev)
+    },
+  })
+  assert.equal(errEvents.some((e) => e.type === 'error_exit'), true)
+  assert.equal(hub.all("SELECT state FROM wakes WHERE dest=? AND state='queued'", codexSid).length, 1)
+  assert.equal(existsSync(join(dir, '.crossagents', 'codex-wake.pid')), false)
 })

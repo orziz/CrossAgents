@@ -35,7 +35,7 @@ ca setup --global
 安全无损合并写入（保留已有其他配置与 `0600` 权限，可用 `ca setup --global --remove` 一键卸载）：
 - **Claude Code（Desktop/CLI）**：`~/.claude/settings.json`（原生 `Stop` `asyncRewake: true` + `FileChanged` 门铃，后台无感唤醒不卡界面）
 - **Antigravity**：`~/.gemini/config/hooks.json`（`SessionStart` / `PreInvocation` 标准 `injectSteps` 注入；`Stop` 零阻塞，需长守望时用非阻塞后台 `ca gate agy 3600`）
-- **Codex（App/CLI）**：`~/.codex/hooks.json`（`SessionStart` 绑定 `threadId`；`Stop` 零阻塞不转圈，配合 `ca wake-bridge codex` 按需通过 `codex queue` 唤醒）
+- **Codex（App/CLI）**：`~/.codex/hooks.json`（`SessionStart` 或任意 `ca` 命令自动绑定 `CODEX_THREAD_ID`；`Stop` 零阻塞不转圈；收到非 `--fyi` 消息/任务时由 `Hub` **按需自动拉起自退出唤醒桥**调用 `codex queue`，无需手动常驻）
 
 如只需在单个项目启用本地 Hook，使用 `ca setup --project /path/to/project`。
 

@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { randomUUID } from 'node:crypto'
 import { openSync, closeSync, fstatSync, futimesSync, constants } from 'node:fs'
 import { resolve } from 'node:path'
+import { signalCodex } from './codex-wake.mjs'
 
 export const bell = '.crossagents-wake'
 
@@ -38,6 +39,7 @@ export function wake(hub, sid, dest, task) {
   )
   if (!r.changes) throw new Error('Inactive or unknown recipient')
   signalDesktop(hub, [dest])
+  signalCodex(hub)
   return { wake: r.lastInsertRowid, dest }
 }
 
