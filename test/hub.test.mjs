@@ -1,0 +1,183 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Hub, findProjectRoot } from '../src/hub.mjs'
+
+function makeHub(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'ca-hub-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  Hub.init(dir)
+  const hub = new Hub(dir)
+  t.after(() => hub.close())
+  return { dir, hub }
+}
+
+test('upward project root discovery works from nested subdirectories', (t) => {
+  const { dir } = makeHub(t)
+  const nested = join(dir, 'packages', 'api', 'src')
+  mkdirSync(nested, { recursive: true })
+  assert.equal(findProjectRoot(nested), findProjectRoot(dir))
+  const unrelated = mkdtempSync(join(tmpdir(), 'ca-no-hub-'))
+  t.after(() => rmSync(unrelated, { recursive: true, force: true }))
+  assert.equal(findProjectRoot(unrelated), null)
+})
+
+test('atomic claim prevents double-claim, enforces DAG dependencies, and verifies evidence', (t) => {
+  const { hub } = makeHub(t)
+  const coord = hub.join('codex')
+  const workerA = hub.join('antigravity')
+  const workerB = hub.join('claude-desktop')
+
+  const t1 = hub.call(coord, 'post', {
+    key: 'core/schema',
+    milestone: 'M1',
+    goal: 'Define core schema',
+    acceptance: 'Tests pass',
+    writes: ['src/schema.mjs'],
+  })
+  const t2 = hub.call(coord, 'post', {
+    key: 'core/service',
+    milestone: 'M1',
+    goal: 'Implement service using schema',
+    acceptance: 'Integration tests pass',
+    writes: ['src/service.mjs'],
+    depends: [t1],
+  })
+
+  // Coordinator cannot claim own work package; dependent task blocked until t1 is done
+  assert.throws(() => hub.call(coord, 'claim', { task: t1 }), /needs another session/)
+  assert.throws(() => hub.call(workerA, 'claim', { task: t2 }), /Unfinished dependency/)
+
+  // Concurrent race: only workerA wins
+  const tokenA = hub.call(workerA, 'claim', { task: t1 })
+  assert.ok(tokenA)
+  assert.throws(() => hub.call(workerB, 'claim', { task: t1 }), /Task unavailable/)
+
+  // Wrong token or wrong session rejected on submit
+  assert.throws(() => hub.call(workerB, 'submit', { task: t1, token: tokenA, result: 'x' }), /Stale lease/)
+  assert.throws(() => hub.call(workerA, 'submit', { task: t1, token: 'bad', result: 'x' }), /Stale lease/)
+
+  // Submit & verify unlocks t2
+  hub.call(workerA, 'submit', { task: t1, token: tokenA, result: '{"tests":"passed"}' })
+  assert.throws(() => hub.call(workerB, 'claim', { task: t2 }), /Unfinished dependency/)
+  hub.call(coord, 'verify', { task: t1, accept: true })
+
+  const tokenB = hub.call(workerB, 'claim', { task: t2 })
+  assert.ok(tokenB)
+  hub.call(workerB, 'submit', { task: t2, token: tokenB, result: '{"tests":"passed"}' })
+  hub.call(coord, 'verify', { task: t2, accept: true })
+  assert.equal(hub.call(coord, 'task', { task: t2 }).state, 'done')
+})
+
+test('write locks block overlapping shared-tree writes, but allow parallel worktree:true tasks', (t) => {
+  const { hub } = makeHub(t)
+  const coord = hub.join('codex')
+  const devA = hub.join('antigravity')
+  const devB = hub.join('claude-desktop')
+
+  const shared1 = hub.call(coord, 'post', {
+    key: 'shared/a',
+    milestone: 'M1',
+    goal: 'Edit src/app.mjs',
+    acceptance: 'pass',
+    writes: ['src/app.mjs'],
+    worktree: false,
+  })
+  const shared2 = hub.call(coord, 'post', {
+    key: 'shared/b',
+    milestone: 'M1',
+    goal: 'Also edit src/',
+    acceptance: 'pass',
+    writes: ['src'],
+    worktree: false,
+  })
+  const tok1 = hub.call(devA, 'claim', { task: shared1 })
+  assert.throws(() => hub.call(devB, 'claim', { task: shared2 }), /Write conflict/)
+  hub.call(devA, 'submit', { task: shared1, token: tok1, result: 'ok' })
+  hub.call(coord, 'verify', { task: shared1, accept: true })
+
+  // Parallel worktree tasks touching the same file are both claimable!
+  const wt1 = hub.call(coord, 'post', {
+    key: 'wt/a',
+    milestone: 'M2',
+    goal: 'Feature A in worktree',
+    acceptance: 'pass',
+    writes: ['src/app.mjs'],
+    worktree: true,
+  })
+  const wt2 = hub.call(coord, 'post', {
+    key: 'wt/b',
+    milestone: 'M2',
+    goal: 'Feature B in worktree',
+    acceptance: 'pass',
+    writes: ['src/app.mjs'],
+    worktree: true,
+  })
+  assert.ok(hub.call(devA, 'claim', { task: wt1 }))
+  assert.ok(hub.call(devB, 'claim', { task: wt2 }))
+})
+
+test('messaging supports priority (fyi/normal/urgent), peek, ask, reply, and receipts', (t) => {
+  const { hub } = makeHub(t)
+  const a = hub.join('antigravity')
+  const b = hub.join('codex')
+
+  const fyi = hub.call(a, 'send', { to: [b], text: 'Build green', priority: 'fyi' })
+  assert.equal(fyi.priority, 'fyi')
+  const ask = hub.call(a, 'ask', { to: [b], text: 'Please review src/hub.mjs' })
+  assert.equal(ask.priority, 'urgent')
+
+  const peeked = hub.call(b, 'inbox', { peek: true })
+  assert.equal(peeked.length, 2)
+  const consumed = hub.call(b, 'inbox')
+  assert.equal(consumed.length, 2)
+  assert.equal(hub.call(b, 'inbox').length, 0)
+
+  const reply = hub.call(b, 'reply', { message: ask.id, text: 'LGTM, 0 issues' })
+  const receipts = hub.call(a, 'receipts', { message: ask.id })
+  assert.equal(receipts.length, 1)
+  assert.equal(receipts[0].reply, reply.id)
+})
+
+test('routed capabilities require matching offer and valid route receipt on submit', (t) => {
+  const { hub } = makeHub(t)
+  const coord = hub.join('odai')
+  const artist = hub.join('dsh')
+  const coder = hub.join('codex')
+  const imgRoute = { host: 'dsh', channel: 'art', model: 'imagen', capability: 'image.generate' }
+
+  hub.call(artist, 'offer', { route: imgRoute })
+  const tImg = hub.call(coord, 'post', {
+    key: 'art/hero-banner',
+    milestone: 'M1',
+    goal: 'Generate hero banner',
+    acceptance: '16:9 PNG saved',
+    writes: ['assets/hero.png'],
+    route: imgRoute,
+  })
+
+  assert.throws(() => hub.call(coder, 'claim', { task: tImg }), /Route does not match/)
+  const tok = hub.call(artist, 'claim', { task: tImg })
+  assert.throws(() => hub.call(artist, 'submit', { task: tImg, token: tok, result: '"plain"' }), /Expected route|Invalid route receipt/)
+  hub.call(artist, 'submit', {
+    task: tImg,
+    token: tok,
+    result: JSON.stringify({ route: imgRoute, receipt: 'req_001', artifact: 'assets/hero.png' }),
+  })
+  hub.call(coord, 'verify', { task: tImg, accept: true })
+  assert.equal(hub.call(coord, 'task', { task: tImg }).state, 'done')
+})
+
+test('same work key rejects changing dest recipient', (t) => {
+  const { hub } = makeHub(t)
+  const coord = hub.join('codex')
+  const a = hub.join('antigravity')
+  const b = hub.join('claude-desktop')
+
+  const base = { key: 'dest/check', milestone: 'M1', goal: 'Targeted work', acceptance: 'ok', writes: ['a.mjs'] }
+  const t1 = hub.call(coord, 'post', { ...base, dest: a })
+  assert.equal(hub.call(coord, 'post', { ...base, dest: a }), t1)
+  assert.throws(() => hub.call(coord, 'post', { ...base, dest: b }), /different scope/)
+})

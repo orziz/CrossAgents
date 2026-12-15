@@ -1,0 +1,55 @@
+{
+  "name": "crossagents",
+  "version": "0.1.0",
+  "description": "Lightweight local multi-agent collaboration bus, DAG task board, write locks, Git worktrees, and non-blocking host adapters (Antigravity, Codex, Claude Code, MCP, CLI)",
+  "license": "MIT",
+  "author": "orziz",
+  "type": "module",
+  "keywords": [
+    "multi-agent",
+    "ai-agents",
+    "mcp",
+    "sqlite",
+    "git-worktree",
+    "codex",
+    "claude-code",
+    "antigravity"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/orziz/CrossAgents.git"
+  },
+  "homepage": "https://github.com/orziz/CrossAgents#readme",
+  "bugs": {
+    "url": "https://github.com/orziz/CrossAgents/issues"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "ca": "./bin/ca.mjs",
+    "cas": "./bin/ca.mjs",
+    "crossagents": "./bin/ca.mjs",
+    "ca-mcp": "./bin/ca-mcp.mjs"
+  },
+  "exports": {
+    ".": "./src/hub.mjs",
+    "./worktree": "./src/worktree.mjs",
+    "./plugin": "./src/plugin-client.mjs",
+    "./setup": "./src/setup.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "LICENSE",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "start": "node bin/ca.mjs chat"
+  }
+}

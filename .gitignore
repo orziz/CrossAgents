@@ -1,0 +1,9 @@
+.crossagents/
+.crossagents-wake
+.claude/
+.codex/
+.agents/
+.vscode/
+CLAUDE.local.md
+node_modules/
+*.tmp.*
