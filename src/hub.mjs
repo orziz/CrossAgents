@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { randomBytes, createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, appendFileSync } from 'node:fs'
 import { dirname, resolve, join } from 'node:path'
-import { setup, signalDesktop, bell } from './standby.mjs'
+import { setup, signalDesktop, signalDsh, bell } from './standby.mjs'
 import { install, notifyIdle } from './native.mjs'
 import { signalCodex } from './codex-wake.mjs'
 import { route, describe } from './route.mjs'
@@ -234,6 +234,7 @@ export class Hub {
     }
     notifyIdle(this)
     if (['ask', 'send', 'reply', 'post', 'submit', 'verify', 'resume', 'handoff', 'defer'].includes(op)) {
+      signalDsh(this)
       signalCodex(this)
     }
     return result

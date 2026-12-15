@@ -141,16 +141,31 @@ export function setupHooks({
     absProject = realpathSync(resolve(projectRoot || process.cwd()))
     if (!remove) Hub.init(absProject, { autoBrief: true })
   }
+  const seen = new Set()
+  const addTarget = (path, updater) => {
+    if (seen.has(path)) return
+    seen.add(path)
+    updated.push(updater(path))
+  }
   for (const host of hosts) {
     if (host === 'claude') {
       const target = global ? join(home, '.claude', 'settings.json') : join(absProject, '.claude', 'settings.local.json')
-      updated.push(mergeGroupedHooksFile(target, buildClaudeHooks(global ? null : absProject), { remove }))
+      addTarget(target, (p) => mergeGroupedHooksFile(p, buildClaudeHooks(global ? null : absProject), { remove }))
+      // Auto-include VS Code Claude Code (~/.claude-vscode) when that config directory already exists.
+      if (global && existsSync(join(home, '.claude-vscode'))) {
+        const vsTarget = join(home, '.claude-vscode', 'settings.json')
+        addTarget(vsTarget, (p) => mergeGroupedHooksFile(p, buildClaudeHooks(null), { remove }))
+      }
+    } else if (host === 'claude-vscode') {
+      if (!global) throw new Error('claude-vscode uses ~/.claude-vscode/settings.json; pass --global')
+      const vsTarget = join(home, '.claude-vscode', 'settings.json')
+      addTarget(vsTarget, (p) => mergeGroupedHooksFile(p, buildClaudeHooks(null), { remove }))
     } else if (host === 'codex') {
       const target = global ? join(home, '.codex', 'hooks.json') : join(absProject, '.codex', 'hooks.json')
-      updated.push(mergeGroupedHooksFile(target, buildCodexHooks(global ? null : absProject), { remove }))
+      addTarget(target, (p) => mergeGroupedHooksFile(p, buildCodexHooks(global ? null : absProject), { remove }))
     } else if (host === 'agy') {
       const target = global ? join(home, '.gemini', 'config', 'hooks.json') : join(absProject, '.agents', 'hooks.json')
-      updated.push(mergeAgyHooksFile(target, buildAgyHooks(global ? null : absProject), { remove }))
+      addTarget(target, (p) => mergeAgyHooksFile(p, buildAgyHooks(global ? null : absProject), { remove }))
     } else {
       throw new Error('Unknown host for setup: ' + host)
     }

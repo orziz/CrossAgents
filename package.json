@@ -1,7 +1,7 @@
 {
   "name": "crossagents",
-  "version": "0.1.1",
-  "description": "Lightweight local multi-agent collaboration bus, DAG task board, write locks, Git worktrees, and non-blocking host adapters (Antigravity, Codex, Claude Code, MCP, CLI)",
+  "version": "0.1.2",
+  "description": "Lightweight local multi-agent collaboration bus, DAG task board, write locks, Git worktrees, and non-blocking host adapters (Antigravity, Codex, Claude Code, DSH, MCP, CLI)",
   "license": "MIT",
   "author": "orziz",
   "type": "module",
@@ -13,7 +13,9 @@
     "git-worktree",
     "codex",
     "claude-code",
-    "antigravity"
+    "antigravity",
+    "deepseek-harness",
+    "dsh"
   ],
   "repository": {
     "type": "git",
@@ -24,7 +26,8 @@
     "url": "https://github.com/orziz/CrossAgents/issues"
   },
   "engines": {
-    "node": ">=22.13.0"
+    "node": ">=22.13.0",
+    "dsh": ">=0.2.0-0"
   },
   "bin": {
     "ca": "bin/ca.mjs",
@@ -34,16 +37,24 @@
   },
   "exports": {
     ".": "./src/hub.mjs",
+    "./dsh": "./src/dsh-plugin.mjs",
     "./worktree": "./src/worktree.mjs",
     "./plugin": "./src/plugin-client.mjs",
-    "./setup": "./src/setup.mjs"
+    "./setup": "./src/setup.mjs",
+    "./package.json": "./package.json"
   },
   "files": [
     "bin/",
     "src/",
+    "cordis.patch.yml",
     "LICENSE",
     "README.md"
   ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"

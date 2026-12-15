@@ -97,9 +97,24 @@ export async function wait(hub, sid, seconds, signal, match) {
   }
 }
 
+function touchBell(root) {
+  let fd
+  try {
+    fd = openSync(resolve(root, bell), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.size || stat.nlink !== 1) return false
+    const now = new Date()
+    futimesSync(fd, now, now)
+    return true
+  } catch {
+    return false
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
+}
+
 // Project-local doorbell: touch the empty .crossagents-wake marker without following symlinks.
 export function signalDesktop(h, targets) {
-  let fd
   try {
     if (targets === undefined) {
       if (
@@ -115,7 +130,7 @@ export function signalDesktop(h, targets) {
       !targets.some((id) =>
         h.get(
           `SELECT 1 FROM sessions s JOIN bindings b ON b.sid=s.id
-           WHERE s.id=? AND s.active=1 AND s.host IN ('claude','claude-desktop')
+           WHERE s.id=? AND s.active=1 AND s.host IN ('claude','claude-desktop','dsh')
            AND EXISTS(SELECT 1 FROM wakes WHERE dest=s.id AND state='queued')`,
           id,
         ),
@@ -123,15 +138,18 @@ export function signalDesktop(h, targets) {
     ) {
       return false
     }
-    fd = openSync(resolve(h.root, bell), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-    const stat = fstatSync(fd)
-    if (!stat.isFile() || stat.size || stat.nlink !== 1) return false
-    const now = new Date()
-    futimesSync(fd, now, now)
-    return true
+    return touchBell(h.root)
   } catch {
     return false
-  } finally {
-    if (fd !== undefined) closeSync(fd)
+  }
+}
+
+// Touch doorbell whenever an active in-process DSH plugin session exists so its fs.watch wakes immediately.
+export function signalDsh(h) {
+  try {
+    if (!h.get("SELECT 1 FROM sessions WHERE active=1 AND host='dsh'")) return false
+    return touchBell(h.root)
+  } catch {
+    return false
   }
 }

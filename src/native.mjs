@@ -3,16 +3,19 @@ import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { execFileSync } from 'node:child_process'
 
-// Inspect only executable paths in parent chain to distinguish Claude Desktop vs CLI vs Copilot.
+// Inspect only executable paths in parent chain to distinguish Claude Desktop vs VS Code vs CLI vs Copilot.
 export function claudeOrigin(pid = process.ppid, lookup = parent) {
+  const cfgDir = process.env.CLAUDE_CONFIG_DIR || ''
+  let sawVscode = /(?:^|[\\/])\.claude-vscode(?:[\\/]|$)/.test(cfgDir)
   for (let hop = 0; hop < 6 && pid > 1; hop++) {
     const row = lookup(pid)
     if (!row) break
     if (/(?:^|\/)copilot-runtime$/.test(row.path)) return 'copilot'
     if (/\/Claude\.app\/Contents\/(MacOS\/Claude|Helpers\/disclaimer)$/.test(row.path)) return 'claude-desktop'
+    if (/\/Visual Studio Code\.app\/|\/Code(?:\s+-\s+Insiders)?\.app\//.test(row.path)) sawVscode = true
     pid = row.ppid
   }
-  return 'claude-cli'
+  return sawVscode ? 'claude-vscode' : 'claude-cli'
 }
 
 function parent(pid) {

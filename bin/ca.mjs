@@ -16,7 +16,7 @@ const help = `ca [--root DIR] [--sid ID | --session KEY] <command>
 
 Project & Setup:
   init [DIR]                           Initialize .crossagents/hub.sqlite in project
-  setup --global [--hosts a,b] [--remove]   Install/remove global opt-in hooks (claude,agy,codex)
+  setup --global [--hosts a,b] [--remove]   Install/remove global opt-in hooks (claude,claude-vscode,agy,codex)
   setup --project [DIR] [--hosts a,b] [--remove]  Install/remove project-local hooks
   setup mcp <host> [DIR]               Print MCP config snippet (gemini-cli|vscode|opencode|claude|agy)
   handoff-context on|off               Toggle automatic project brief on SessionStart

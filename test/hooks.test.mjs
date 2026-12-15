@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Hub } from '../src/hub.mjs'
 import { setupHooks, mcpConfigFor } from '../src/setup.mjs'
+import { claudeOrigin } from '../src/native.mjs'
 
 const hookScript = resolve(import.meta.dirname, '..', 'src', 'hook.mjs')
 
@@ -143,4 +144,52 @@ test('setupHooks --global merges non-destructively and --remove cleanly uninstal
   // MCP config generator sanity check
   const mcp = mcpConfigFor('vscode', fakeHome)
   assert.ok(mcp.config.servers.crossagents.args[0].endsWith('ca-mcp.mjs'))
+})
+
+test('setupHooks --global auto-includes ~/.claude-vscode when present and claudeOrigin detects claude-vscode', (t) => {
+  const fakeHome = mkdtempSync(join(tmpdir(), 'ca-vscode-home-'))
+  t.after(() => rmSync(fakeHome, { recursive: true, force: true }))
+
+  // Without ~/.claude-vscode, setupHooks does NOT create it
+  const withoutVs = setupHooks({ global: true, home: fakeHome })
+  assert.equal(withoutVs.updated.length, 3)
+
+  // Once ~/.claude-vscode exists, setupHooks automatically merges into it while preserving settings
+  mkdirSync(join(fakeHome, '.claude-vscode'), { recursive: true })
+  const vsSettings = join(fakeHome, '.claude-vscode', 'settings.json')
+  writeFileSync(vsSettings, JSON.stringify({ modelSettings: { demo: { effortLevel: 'high' } } }), { mode: 0o600 })
+  chmodSync(vsSettings, 0o600)
+
+  const withVs = setupHooks({ global: true, home: fakeHome })
+  assert.equal(withVs.updated.length, 4)
+  assert.ok(withVs.updated.includes(vsSettings))
+  const parsed = JSON.parse(readFileSync(vsSettings, 'utf8'))
+  assert.deepEqual(parsed.modelSettings, { demo: { effortLevel: 'high' } })
+  assert.equal(parsed.hooks.Stop[0].hooks[0].asyncRewake, true)
+
+  // --remove cleans up ~/.claude-vscode too
+  setupHooks({ global: true, home: fakeHome, remove: true })
+  const cleaned = JSON.parse(readFileSync(vsSettings, 'utf8'))
+  assert.deepEqual(cleaned.modelSettings, { demo: { effortLevel: 'high' } })
+  assert.equal(cleaned.hooks, undefined)
+
+  // claudeOrigin detects VS Code parent chain vs Desktop vs CLI
+  assert.equal(
+    claudeOrigin(100, (p) =>
+      p === 100
+        ? { ppid: 50, path: '/usr/local/bin/claude' }
+        : p === 50
+          ? { ppid: 1, path: '/Applications/Visual Studio Code.app/Contents/MacOS/Electron' }
+          : undefined,
+    ),
+    'claude-vscode',
+  )
+  assert.equal(
+    claudeOrigin(100, (p) =>
+      p === 100
+        ? { ppid: 50, path: '/Applications/Claude.app/Contents/MacOS/Claude' }
+        : undefined,
+    ),
+    'claude-desktop',
+  )
 })
