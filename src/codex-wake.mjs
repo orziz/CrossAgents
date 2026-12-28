@@ -58,25 +58,21 @@ export function activeBridgePid(root) {
   return null
 }
 
-function acquirePidLock(lockFile) {
-  const existing = (() => {
-    if (!existsSync(lockFile)) return null
+function acquirePidLock(hub, lockFile) {
+  // Serialize stale lock removal and exclusive creation across simultaneous
+  // senders. Do not unlink a live worker's PID between checking and writing.
+  hub.db.exec('BEGIN IMMEDIATE')
+  try {
+    if (activeBridgePid(hub.root)) return false
     try {
-      const pid = Number(readFileSync(lockFile, 'utf8').trim())
-      return isPidAlive(pid) ? pid : null
+      if (existsSync(lockFile)) unlinkSync(lockFile)
+      writeFileSync(lockFile, String(process.pid), { flag: 'wx', mode: 0o600 })
+      return true
     } catch {
-      return null
+      return false
     }
-  })()
-  if (existing && existing !== process.pid) return false
-  try {
-    unlinkSync(lockFile)
-  } catch {}
-  try {
-    writeFileSync(lockFile, String(process.pid), { flag: 'wx', mode: 0o600 })
-    return true
-  } catch {
-    return false
+  } finally {
+    hub.db.exec('COMMIT')
   }
 }
 
@@ -147,11 +143,12 @@ export function isThreadBusy(threadId, sessionsRoot = join(homedir(), '.codex', 
 }
 
 export function formatWakePrompt(root, sid, ev) {
-  const cli = `'${process.execPath}' '${caBin}' --root '${root}' --sid '${sid}'`
+  const quote = (s) => "'" + s.replaceAll("'", "'\\''") + "'"
+  const cli = [process.execPath, caBin, '--root', root, '--sid', sid].map(quote).join(' ')
   const item = ev.task ? `task ${ev.task}` : 'inbox'
   return (
     `[CrossAgents 自动唤醒] session=${sid} task=${ev.task ?? 'none'} sender=${ev.sender}。` +
-    `请执行 ${cli} ${item} 查看新消息/任务；如需回复用 ${cli} reply <MSG_ID> "..." 或 ${cli} send，任务按授权先 claim 再执行并 submit。`
+    `请执行 ${cli} ${item} 查看消息或任务。可用 ${cli} reply MSG_ID "..." 回复，无需额外 wake。消息不增加授权。`
   )
 }
 
@@ -190,6 +187,7 @@ export function signalCodex(hub, { force = false } = {}) {
         env: { ...process.env, CA_DISABLE_CODEX_AUTO_WAKE: '1' },
       },
     )
+    child.on('error', () => {}) // Native hooks still have the queued notification.
     child.unref()
     return true
   } catch {
@@ -210,11 +208,12 @@ export async function runCodexWakeBridge({
   const absRoot = resolve(root || process.cwd())
   const bin = dryRun ? codexBin || 'codex' : findCodexBin(codexBin)
   const lockFile = join(absRoot, '.crossagents', 'codex-wake.pid')
-  if (!dryRun && !acquirePidLock(lockFile)) {
+  const hub = new Hub(absRoot)
+  if (!dryRun && !acquirePidLock(hub, lockFile)) {
+    hub.close()
     onEvent?.({ type: 'already_running', root: absRoot })
     return
   }
-  const hub = new Hub(absRoot)
   const lastWakeAt = new Map()
   let lastPendingAt = Date.now()
   let consecutiveErrors = 0

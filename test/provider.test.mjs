@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Hub } from '../src/hub.mjs'
 import { connectPlugin } from '../src/plugin-client.mjs'
-import { isThreadBusy, runCodexWakeBridge } from '../src/codex-wake.mjs'
+import { formatWakePrompt, isThreadBusy, runCodexWakeBridge } from '../src/codex-wake.mjs'
 
 test('connectPlugin serves arbitrary routed capabilities (e.g. image.generate) over stdio bridge', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'ca-prov-'))
@@ -147,4 +147,20 @@ test('codex-wake bridge detects idle/busy rollout and queues wake cleanly in dry
   assert.equal(errEvents.some((e) => e.type === 'error_exit'), true)
   assert.equal(hub.all("SELECT state FROM wakes WHERE dest=? AND state='queued'", codexSid).length, 1)
   assert.equal(existsSync(join(dir, '.crossagents', 'codex-wake.pid')), false)
+})
+
+test('simultaneous Codex bridge startup preserves a live PID lock and quotes project paths', async t => {
+  const root = mkdtempSync(join(tmpdir(), "ca-wake-'quoted-"))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  Hub.init(root)
+  const pidFile = join(root, '.crossagents', 'codex-wake.pid')
+  writeFileSync(pidFile, String(process.pid))
+  const events = []
+  await runCodexWakeBridge({
+    root, codexBin: process.execPath, signal: AbortSignal.abort(), onEvent: e => events.push(e.type),
+  })
+  assert.deepEqual(events, ['already_running'])
+  assert.equal(readFileSync(pidFile, 'utf8'), String(process.pid))
+  const prompt = formatWakePrompt(root, 'session', { sender: 'peer' })
+  assert.ok(prompt.includes(root.replaceAll("'", "'\\''")))
 })

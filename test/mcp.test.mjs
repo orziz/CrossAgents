@@ -5,13 +5,29 @@ import { createInterface } from 'node:readline'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { Hub } from '../src/hub.mjs'
 
 const mcpBin = resolve(import.meta.dirname, '..', 'bin', 'ca-mcp.mjs')
 
-function startClient(dir, label) {
-  const child = spawn(process.execPath, [mcpBin, dir, label], { stdio: ['pipe', 'pipe', 'pipe'] })
+function startClient(dir, label, env = {}) {
+  const child = spawn(process.execPath, [mcpBin, dir, label], {
+    stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, CA_DISABLE_CODEX_AUTO_WAKE: '1', ...env },
+  })
   const rl = createInterface({ input: child.stdout })
   const pending = new Map()
+  let failure, stderr = ''
+  child.stderr.on('data', data => { stderr = (stderr + data).slice(-4096) })
+  const fail = error => {
+    failure ??= error
+    for (const { reject } of pending.values()) reject(failure)
+    pending.clear()
+  }
+  child.on('error', fail)
+  child.stdin.on('error', fail)
+  const closed = new Promise(resolve => child.once('close', (code, signal) => {
+    fail(new Error(`MCP ${label} exited (${signal || code}): ${stderr}`))
+    resolve()
+  }))
   let nextId = 1
   rl.on('line', (line) => {
     const msg = JSON.parse(line)
@@ -23,6 +39,7 @@ function startClient(dir, label) {
   })
   const rpc = (method, params = {}) =>
     new Promise((resolve, reject) => {
+      if (failure) return reject(failure)
       const id = nextId++
       pending.set(id, { resolve, reject })
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
@@ -33,23 +50,45 @@ function startClient(dir, label) {
     assert.ok(!res.result.isError, res.result.content[0].text)
     return JSON.parse(res.result.content[0].text)
   }
-  const close = () =>
-    new Promise((resolve) => {
-      child.once('close', resolve)
-      child.stdin.end()
-    })
+  const close = () => {
+    child.stdin.end()
+    return closed
+  }
   return { rpc, call, close }
 }
 
+test('MCP reuses the exact native session and disconnecting leaves it and the project preference intact', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ca-mcp-native-'))
+  const hub = new Hub(Hub.init(dir))
+  t.after(() => { hub.close(); rmSync(dir, { recursive: true, force: true }) })
+  hub.setBrief(false)
+  const sid = hub.register('agy', 'agy-window-0001', { conversationId: 'window-0001' })
+  const other = hub.register('agy', 'agy-window-0002', { conversationId: 'window-0002' })
+  const client = startClient(dir, 'agy', { ANTIGRAVITY_CONVERSATION_ID: 'window-0001' })
+  try {
+    const status = await client.call('status')
+    assert.equal(status.me, sid)
+    assert.equal(status.sessions.length, 2)
+    const mail = await client.call('send', { to: ['agy'], text: 'check' })
+    assert.deepEqual(mail.recipients, [other])
+    const bad = await client.rpc('tools/call', { name: 'worktree', arguments: { action: 'clean', task: 1, force: 'false' } })
+    assert.ok(bad.result.isError)
+  } finally {
+    await client.close()
+  }
+  assert.equal(hub.bound('agy-window-0001'), sid)
+  assert.equal(hub.briefEnabled(), false)
+  assert.equal(hub.call(other, 'inbox')[0].sender, sid)
+})
+
 test('two MCP clients collaborate end-to-end across initialize, send, post, claim, submit, verify', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'ca-mcp-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
 
   const a = startClient(dir, 'antigravity')
   const b = startClient(dir, 'claude')
   t.after(async () => {
-    await a.close()
-    await b.close()
+    await Promise.all([a.close(), b.close()])
+    rmSync(dir, { recursive: true, force: true })
   })
 
   const initA = await a.rpc('initialize', { protocolVersion: '2025-06-18' })

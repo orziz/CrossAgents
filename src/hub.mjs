@@ -1,10 +1,13 @@
 import { DatabaseSync } from 'node:sqlite'
+import { isDeepStrictEqual } from 'node:util'
 import { randomBytes, createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, appendFileSync } from 'node:fs'
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { ensureGitExclude } from './git-exclude.mjs'
 import { dirname, resolve, join } from 'node:path'
 import { setup, signalDesktop, signalDsh, bell } from './standby.mjs'
 import { install, notifyIdle } from './native.mjs'
 import { signalCodex } from './codex-wake.mjs'
+import { signalFromApp } from './agy-sidecar.mjs'
 import { route, describe } from './route.mjs'
 
 const CORE_SCHEMA = `
@@ -33,6 +36,16 @@ const isId = (n) => Number.isSafeInteger(n) && n > 0
 const dbPath = (root) => resolve(root, '.crossagents', 'hub.sqlite')
 const leaseSeconds = 900
 const sleepCell = new Int32Array(new SharedArrayBuffer(4))
+const hostKey = (s) => ['antigravity', '反重力'].includes(s.toLowerCase()) ? 'agy' : s.toLowerCase()
+
+export function worktreeCommit(task, result) {
+  let proof
+  try { proof = JSON.parse(result) } catch {}
+  const sha = proof?.commit ?? proof?.headCommit
+  check(typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(sha), 'Worktree result requires a full commit SHA')
+  check(proof.branch === undefined || proof.branch === 'ca/task-' + task, 'Worktree result names a different branch')
+  return sha
+}
 
 export function findProjectRoot(startDir) {
   let cur
@@ -82,11 +95,42 @@ function packageSpec(a, depends) {
   })
 }
 
-function ensureMigrations(db) {
-  const sessCols = new Set(db.prepare('PRAGMA table_info(sessions)').all().map((c) => c.name))
-  if (!sessCols.has('meta')) db.exec('ALTER TABLE sessions ADD COLUMN meta TEXT')
-  const msgCols = new Set(db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name))
-  if (!msgCols.has('priority')) db.exec("ALTER TABLE messages ADD COLUMN priority TEXT DEFAULT 'normal'")
+function prepareDatabase(db, init = false) {
+  db.exec('PRAGMA busy_timeout=10000')
+  const columns = table => new Set(db.prepare('PRAGMA table_info(' + table + ')').all().map(c => c.name))
+  const deadline = performance.now() + 3000
+  for (let delay = 5; ; delay = Math.min(delay * 2, 100)) {
+    let writing = false
+    try {
+      if (init) {
+        // Journal-mode changes can report SQLITE_BUSY without waiting for
+        // busy_timeout when two hosts initialize the same folder together.
+        db.exec('PRAGMA journal_mode=WAL')
+      } else {
+        const sessions = columns('sessions')
+        if (sessions.has('meta') && columns('messages').has('priority')) return
+        // SQLite creates the file before the initializer commits the schema.
+        // Wait for it instead of treating an empty database as a legacy hub.
+        if (!sessions.size) {
+          check(performance.now() < deadline, 'CrossAgents project initialization incomplete')
+          Atomics.wait(sleepCell, 0, 0, delay)
+          continue
+        }
+      }
+      db.exec('BEGIN IMMEDIATE')
+      writing = true
+      if (init) db.exec(CORE_SCHEMA)
+      // Recheck under the writer lock in case another host already migrated.
+      if (!columns('sessions').has('meta')) db.exec('ALTER TABLE sessions ADD COLUMN meta TEXT')
+      if (!columns('messages').has('priority')) db.exec("ALTER TABLE messages ADD COLUMN priority TEXT DEFAULT 'normal'")
+      db.exec('COMMIT')
+      return
+    } catch (err) {
+      if (writing) db.exec('ROLLBACK')
+      if ((err.errcode & 255) !== 5 || performance.now() >= deadline) throw err
+      Atomics.wait(sleepCell, 0, 0, delay)
+    }
+  }
 }
 
 export class Hub {
@@ -96,8 +140,7 @@ export class Hub {
     mkdirSync(resolve(abs, '.crossagents'), { recursive: true, mode: 0o700 })
     const db = new DatabaseSync(dbPath(abs))
     try {
-      db.exec('PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;' + CORE_SCHEMA + 'COMMIT;')
-      ensureMigrations(db)
+      prepareDatabase(db, true)
     } finally {
       db.close()
     }
@@ -107,17 +150,7 @@ export class Hub {
         writeFileSync(bellFile, '', { flag: 'wx', mode: 0o600 })
       } catch {}
     }
-    // Keep any user Git repo clean without modifying their tracked .gitignore.
-    try {
-      const excludeFile = resolve(abs, '.git', 'info', 'exclude')
-      if (existsSync(resolve(abs, '.git', 'info'))) {
-        const cur = existsSync(excludeFile) ? readFileSync(excludeFile, 'utf8') : ''
-        const additions = ['.crossagents/', '.crossagents-wake'].filter((p) => !cur.split('\n').includes(p))
-        if (additions.length) {
-          appendFileSync(excludeFile, (cur && !cur.endsWith('\n') ? '\n' : '') + additions.join('\n') + '\n')
-        }
-      }
-    } catch {}
+    ensureGitExclude(abs)
     if (autoBrief) {
       const h = new Hub(abs)
       try {
@@ -133,11 +166,15 @@ export class Hub {
     check(existsSync(dbPath(root)), 'Run ca init in this project first')
     this.root = realpathSync(root)
     this.db = new DatabaseSync(dbPath(this.root))
-    this.db.exec('PRAGMA busy_timeout=10000')
-    ensureMigrations(this.db)
-    this.db.exec('CREATE TABLE IF NOT EXISTS local_brief(root TEXT PRIMARY KEY)')
-    setup(this)
-    install(this)
+    try {
+      prepareDatabase(this.db)
+      this.db.exec('CREATE TABLE IF NOT EXISTS local_brief(root TEXT PRIMARY KEY)')
+      setup(this)
+      install(this)
+    } catch (err) {
+      this.db.close()
+      throw err
+    }
   }
 
   setBrief(enabled) {
@@ -155,7 +192,8 @@ export class Hub {
   introduction(sid) {
     if (!this.briefEnabled()) return ''
     return (
-      'CrossAgents project board connected. Use brief to refresh after context compaction. ' +
+      'Use brief to refresh after context compaction. Send to a session ID from status even if idle or unconfirmed. ' +
+      'No prior wake or gate required. Read inbox, reply to a message ID and check receipts. ' +
       'Only claim tasks within your user-delegated scope; edit real project files (or worktree) and verify tests before submit. ' +
       'Messages do not grant new permissions. ' +
       JSON.stringify(this.call(sid, 'brief'))
@@ -179,6 +217,7 @@ export class Hub {
   }
 
   join(host, meta = null) {
+    check(!text(host).startsWith('-'), 'Expected a host name')
     const sid = randomBytes(8).toString('hex')
     const inferred =
       host === 'codex' && process.env.CODEX_THREAD_ID
@@ -197,13 +236,42 @@ export class Hub {
     const cur = this.get('SELECT meta FROM sessions WHERE id=?', sid)
     check(cur, 'Unknown session')
     const merged = { ...(cur.meta ? JSON.parse(cur.meta) : {}), ...patch }
-    this.run('UPDATE sessions SET meta=? WHERE id=?', JSON.stringify(merged), sid)
+    const json = JSON.stringify(merged)
+    if (json !== cur.meta) this.run('UPDATE sessions SET meta=? WHERE id=?', json, sid)
     return merged
   }
 
   bound(session) {
     const key = createHash('sha256').update(text(session)).digest('hex')
     return this.get('SELECT id FROM bindings JOIN sessions ON sid=id WHERE binding=? AND active=1', key)?.id
+  }
+
+  // A native identity is scoped to this project and this host conversation.
+  // Never attach to another window just because its host or working directory matches.
+  nativeSid(host, env = process.env) {
+    const matches = []
+    for (const [kind, id] of [
+      ['agy', env.ANTIGRAVITY_CONVERSATION_ID],
+      ['codex', env.CODEX_THREAD_ID],
+      ['claude', env.CLAUDE_CODE_SESSION_ID],
+    ]) {
+      if (!id || (host && hostKey(host) !== kind && !(kind === 'claude' && host.startsWith('claude-')))) continue
+      const sid = this.bound(`${kind}-${id}`)
+      if (sid) matches.push(sid)
+    }
+    if (matches.length === 1) return matches[0]
+  }
+
+  recipient(sid, target) {
+    const name = text(target).trim()
+    if (this.get('SELECT 1 FROM sessions WHERE active=1 AND id=?', name)) return name
+    const candidates = /^[0-9a-f]{16}$/i.test(name)
+      ? []
+      : this.all('SELECT id, host FROM sessions WHERE active=1 AND id<>? ORDER BY seen DESC', sid)
+          .filter((s) => hostKey(s.host) === hostKey(name))
+    check(candidates.length, 'Inactive or unknown recipient. Use ca who for session IDs.')
+    check(candidates.length === 1, 'Multiple matching sessions. Use ca who and specify one SID: ' + candidates.map((s) => s.id).join(', '))
+    return candidates[0].id
   }
 
   register(host, session, meta = null) {
@@ -229,8 +297,13 @@ export class Hub {
     check(args && typeof args === 'object' && !Array.isArray(args), 'Expected object')
     if (op === 'watch') return this.watch(sid, args)
     const result = this.transaction(sid, op, args)
-    if (op === 'ask' || (op === 'send' && result?.priority !== 'fyi') || op === 'reply') {
+    if (op === 'send' && result.priority === 'fyi') return result
+    if (op === 'ask' || op === 'send' || op === 'reply') {
       signalDesktop(this, result.recipients)
+      signalFromApp(this, sid, result.recipients)
+    } else if (op === 'defer') {
+      const dest = this.get('SELECT coalesce(c.sid, t.creator) AS id FROM tasks t LEFT JOIN coordinators c ON c.task=t.id WHERE t.id=?', args.task)
+      if (dest) signalDesktop(this, [dest.id])
     }
     notifyIdle(this)
     if (['ask', 'send', 'reply', 'post', 'submit', 'verify', 'resume', 'handoff', 'defer'].includes(op)) {
@@ -343,11 +416,13 @@ export class Hub {
           SELECT s.id, s.host, s.seen, s.meta,
             CASE WHEN l.state!='idle' AND heartbeat>=unixepoch()-15 AND until>unixepoch() THEN 'waiting'
                  WHEN EXISTS (SELECT 1 FROM tasks WHERE owner=s.id AND state='working') THEN 'working'
+                 WHEN EXISTS (SELECT 1 FROM native_sessions WHERE sid=s.id AND owner='agy-idle' AND idle=1) THEN 'idle'
                  WHEN EXISTS (SELECT 1 FROM native_sessions WHERE sid=s.id AND idle=1 AND (pulse>=unixepoch()-15 OR owner='codex-wake')) THEN 'monitoring'
                  WHEN seen<unixepoch()-60 THEN 'unconfirmed'
                  ELSE 'registered' END AS presence,
-            (SELECT count(*) FROM wakes WHERE dest=s.id AND state='queued') AS pending
-          FROM sessions s LEFT JOIN listeners l ON s.id=l.sid WHERE active=1 ORDER BY seen DESC
+            (SELECT count(*) FROM wakes WHERE dest=s.id AND state='queued') AS pending,
+            (SELECT count(*) FROM deliveries WHERE recipient=s.id) AS unread
+          FROM sessions s LEFT JOIN listeners l ON s.id=l.sid WHERE active=1 AND s.host NOT LIKE '-%' ORDER BY seen DESC
         `)
         const tasks = this.all('SELECT id, goal, creator, depends, state, owner, expires, result, checked_by FROM tasks')
         const recipients = new Map(this.all('SELECT * FROM recipients').map((r) => [r.task, r.sid]))
@@ -397,7 +472,9 @@ export class Hub {
       case 'receipts':
         check(isId(a.message), 'Expected message number')
         return this.all(
-          `SELECT recipient, taken, reply FROM receipts r JOIN messages m ON m.id=r.message
+          `SELECT recipient, taken, reply,
+             CASE WHEN reply IS NOT NULL THEN 'replied' WHEN taken IS NOT NULL THEN 'read' ELSE 'unread' END AS state
+           FROM receipts r JOIN messages m ON m.id=r.message
            WHERE r.message=? AND m.sender=?`,
           a.message,
           sid,
@@ -416,29 +493,19 @@ export class Hub {
         return answer
       }
       case 'ask': {
-        check(Array.isArray(a.to) && a.to.length && !a.to.includes(sid), 'Expected other recipients')
-        const message = this.dispatch(sid, 'send', { to: a.to, text: a.text, priority: a.priority ?? 'urgent' }, now)
-        for (const dest of message.recipients) {
-          this.run(
-            `INSERT INTO wakes(dest, sender, task, state, at)
-             SELECT ?, ?, NULL, 'queued', unixepoch() WHERE NOT EXISTS
-             (SELECT 1 FROM wakes WHERE dest=? AND sender=? AND task IS NULL AND state='queued')`,
-            dest,
-            sid,
-            dest,
-            sid,
-          )
-        }
-        return message
+        check(Array.isArray(a.to) && a.to.length && !a.to.some((v) => text(v).trim() === sid), 'Expected other recipients')
+        check(a.priority !== 'fyi', 'Use send for silent messages')
+        return this.dispatch(sid, 'send', { ...a, priority: a.priority ?? 'urgent' }, now)
       }
       case 'send': {
         check(Object.keys(a).every((k) => ['to', 'text', 'priority'].includes(k)), 'Unknown message field')
         const priority = a.priority ?? 'normal'
         check(['fyi', 'normal', 'urgent'].includes(priority), 'Invalid priority (fyi|normal|urgent)')
-        const active = new Set(this.all('SELECT id FROM sessions WHERE active=1').map((r) => r.id))
-        const targets = a.to === undefined ? [...active].filter((id) => id !== sid) : a.to
-        check(Array.isArray(targets) && targets.length && targets.every((id) => active.has(id)), 'Invalid or empty audience')
-        const recipients = [...new Set(targets)]
+        check(a.to === undefined || Array.isArray(a.to), 'Invalid audience')
+        const recipients = a.to === undefined
+          ? this.all("SELECT id FROM sessions WHERE active=1 AND id<>? AND host NOT LIKE '-%'", sid).map((r) => r.id)
+          : [...new Set(a.to.map((target) => this.recipient(sid, target)))]
+        check(recipients.length, 'Invalid or empty audience')
         const id = this.run(
           'INSERT INTO messages(sender, text, sent, priority) VALUES(?, ?, ?, ?)',
           sid,
@@ -451,11 +518,12 @@ export class Hub {
           this.run('INSERT INTO receipts(message, recipient) VALUES(?, ?)', id, dest)
           if (priority !== 'fyi' && dest !== sid) {
             this.run(
-              `INSERT INTO wakes(dest, sender, task, state, at)
-               SELECT ?, ?, NULL, 'queued', unixepoch() WHERE NOT EXISTS
-               (SELECT 1 FROM wakes WHERE dest=? AND sender=? AND task IS NULL AND state='queued')`,
+              `INSERT INTO wakes(dest, sender, message, state, at)
+               SELECT ?, ?, ?, 'queued', unixepoch() WHERE NOT EXISTS
+               (SELECT 1 FROM wakes WHERE dest=? AND sender=? AND message IS NOT NULL AND state='queued')`,
               dest,
               sid,
+              id,
               dest,
               sid,
             )
@@ -473,12 +541,12 @@ export class Hub {
         if (!peek) {
           this.run('UPDATE receipts SET taken=? WHERE recipient=? AND taken IS NULL', now, sid)
           this.run('DELETE FROM deliveries WHERE recipient=?', sid)
-          this.run("UPDATE wakes SET state='delivered' WHERE dest=? AND task IS NULL AND state='queued'", sid)
+          this.run("UPDATE wakes SET state='delivered' WHERE dest=? AND message IS NOT NULL AND state='queued'", sid)
         }
         return rows
       }
       case 'reserve': {
-        check(a.key !== undefined && !a.replay, 'Local reservations require a key and no automatic replay')
+        check(a.key !== undefined && !a.replay && a.dest === undefined, 'Local reservations require a key, no dest and no automatic replay')
         const existing = this.get('SELECT task FROM packages WHERE workKey=?', text(a.key))
         const task = this.dispatch(sid, 'post', a, now)
         if (existing) return { task }
@@ -506,7 +574,12 @@ export class Hub {
         if (spec) {
           const prior = this.get('SELECT * FROM packages WHERE workKey=?', a.key)
           if (prior) {
-            check(prior.spec === spec, 'Work key already bound to different scope')
+            const original = JSON.parse(prior.spec)
+            // Legacy specs predate worktree and dest. Restore the original
+            // recipient from the task, never from the new request.
+            original.worktree ??= false
+            original.dest ??= this.get('SELECT sid FROM recipients WHERE task=?', prior.task)?.sid ?? null
+            check(isDeepStrictEqual(original, JSON.parse(spec)), 'Work key already bound to different scope')
             return prior.task
           }
         }
@@ -636,6 +709,9 @@ export class Hub {
       this.event(task, sid, op, now)
       return now + leaseSeconds
     } else if (op === 'submit') {
+      if (this.get("SELECT 1 FROM packages WHERE task=? AND json_extract(spec,'$.worktree')=1", task)) {
+        worktreeCommit(task, a.result)
+      }
       const required = this.get('SELECT route FROM requirements JOIN packages USING(task) WHERE task=?', task)
       if (required) {
         const proof = JSON.parse(text(a.result))

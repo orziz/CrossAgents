@@ -1,9 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Hub, findProjectRoot } from '../src/hub.mjs'
+import { wake } from '../src/standby.mjs'
 
 function makeHub(t) {
   const dir = mkdtempSync(join(tmpdir(), 'ca-hub-'))
@@ -22,6 +25,52 @@ test('upward project root discovery works from nested subdirectories', (t) => {
   const unrelated = mkdtempSync(join(tmpdir(), 'ca-no-hub-'))
   t.after(() => rmSync(unrelated, { recursive: true, force: true }))
   assert.equal(findProjectRoot(unrelated), null)
+})
+
+test('a second host can join between database creation and the first schema commit', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ca-start-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  mkdirSync(join(dir, '.crossagents'))
+  writeFileSync(join(dir, '.crossagents', 'hub.sqlite'), '')
+  const modulePath = new URL('../src/hub.mjs', import.meta.url).href
+  const creator = spawn(process.execPath, ['--input-type=module', '-e',
+    `import { Hub } from ${JSON.stringify(modulePath)}; Hub.init(process.argv[1])`, dir])
+  const closed = once(creator, 'close')
+  const hub = new Hub(dir)
+  try {
+    assert.equal((await closed)[0], 0)
+    assert.equal(hub.briefEnabled(), true)
+    assert.deepEqual(hub.snapshot().sessions, [])
+  } finally { hub.close() }
+})
+
+test('legacy notification schema upgrades in place without dropping pending mail or unrelated signals', t => {
+  const { dir, hub } = makeHub(t)
+  const a = hub.join('sender')
+  const b = hub.join('agy')
+  const c = hub.join('peer')
+  const msg = hub.call(a, 'ask', { to: [b], text: 'unread' })
+  const explicit = wake(hub, c, b)
+  hub.db.exec('ALTER TABLE wakes DROP COLUMN message')
+  const updated = new Hub(dir)
+  t.after(() => updated.close())
+  assert.equal(updated.call(b, 'inbox')[0].id, msg.id)
+  assert.deepEqual(updated.all("SELECT id FROM wakes WHERE state='queued'").map(r => r.id), [explicit.wake])
+  assert.equal(updated.call(a, 'receipts', { message: msg.id })[0].state, 'read')
+})
+
+test('legacy work keys retain their original destination and local reservations cannot take a directed task', t => {
+  const { hub } = makeHub(t)
+  const a = hub.join('sender')
+  const b = hub.join('recipient')
+  const c = hub.join('peer')
+  const job = { key: 'old-key', goal: 'review', milestone: '1', acceptance: 'tested', dest: b }
+  assert.throws(() => hub.call(a, 'reserve', job), /no dest/)
+  const task = hub.call(a, 'post', job)
+  hub.run("UPDATE packages SET spec=json_remove(spec,'$.dest','$.worktree') WHERE task=?", task)
+  assert.equal(hub.call(a, 'post', job), task)
+  assert.throws(() => hub.call(a, 'post', { ...job, dest: c }), /different scope/)
+  assert.throws(() => hub.call(a, 'post', { ...job, worktree: true }), /different scope/)
 })
 
 test('atomic claim prevents double-claim, enforces DAG dependencies, and verifies evidence', (t) => {

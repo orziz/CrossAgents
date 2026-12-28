@@ -84,14 +84,12 @@ function formatWakeMessage(root, sid, ev) {
   )
 }
 
-function deliverToAgent(agent, msg) {
+async function deliverToAgent(agent, msg) {
   if (typeof agent.followup === 'function') {
-    agent.followup(msg)
-    return true
+    return (await agent.followup(msg)) !== false
   }
   if (typeof agent.send === 'function') {
-    agent.send(msg, 'next-turn', true)
-    return true
+    return (await agent.send(msg, 'next-turn', true)) !== false
   }
   return false
 }
@@ -145,7 +143,7 @@ export function apply(ctx, config = {}) {
     } catch {}
   }
 
-  function checkAndWake(b) {
+  async function checkAndWake(b) {
     if (b.disposed || pluginDisposed || b.delivering) return false
     if (!isAgentIdle(b.agent)) {
       updateIdlePulse(b)
@@ -158,7 +156,7 @@ export function apply(ctx, config = {}) {
       const ev = peekForSession(b.hub, b.sid)
       if (!ev) return false
       const msg = createRelayMessage(formatWakeMessage(b.root, b.sid, ev))
-      if (!deliverToAgent(b.agent, msg)) return false
+      if (!(await deliverToAgent(b.agent, msg)) || b.disposed) return false
       ackForSession(b.hub, b.sid, ev)
       b.lastWakeAt = Date.now()
       try {
@@ -209,7 +207,7 @@ export function apply(ctx, config = {}) {
         if (typeof agent.inject === 'function') {
           const cli = cliFor(root)
           const intro =
-            `CrossAgents connected (session ${sid}). CLI: ${cli} --sid ${sid} <brief|status|inbox|task|claim|submit|verify>. ` +
+            `CrossAgents connected (session ${sid}). CLI: ${cli} --sid ${sid} <who|send|ask|inbox|reply|receipts|brief|status|task|claim|submit|verify>. ` +
             hub.introduction(sid)
           try {
             agent.inject(createNoticeMessage(intro, `CrossAgents connected (${sid})`))

@@ -48,6 +48,7 @@ export function install(h) {
       event INTEGER PRIMARY KEY, task INTEGER, dest TEXT, at INTEGER
     );
     CREATE TABLE IF NOT EXISTS desktop_bells(sid TEXT, event INTEGER, PRIMARY KEY(sid, event));
+    CREATE TABLE IF NOT EXISTS mail_reminders(sid TEXT PRIMARY KEY, message INTEGER);
     CREATE TABLE IF NOT EXISTS attempts(event INTEGER, dest TEXT, PRIMARY KEY(event, dest));
     CREATE TABLE IF NOT EXISTS coordinators(task INTEGER PRIMARY KEY, sid TEXT);
     CREATE TABLE IF NOT EXISTS packages(task INTEGER PRIMARY KEY, workKey TEXT UNIQUE, spec TEXT);
@@ -83,8 +84,7 @@ export function peekForSession(h, sid, { onlyRoute = false, plainOnly = false } 
   h.db.exec('BEGIN IMMEDIATE')
   try {
     h.expire(Date.now() / 1000)
-    const busy = h.get("SELECT 1 FROM tasks WHERE owner=? AND state='working'", sid)
-    const event = busy ? undefined : available(h, sid, onlyRoute, plainOnly, true)
+    const event = available(h, sid, onlyRoute, plainOnly, true)
     h.db.exec('COMMIT')
     return event
   } catch (e) {
@@ -118,21 +118,48 @@ export function ackForSession(h, sid, event) {
 }
 
 // Pull one ready event for a non-blocking wake bridge (e.g. Antigravity PreInvocation / Codex UserPromptSubmit).
-export function pullForSession(h, sid, { onlyRoute = false, plainOnly = false } = {}) {
+export function pullForSession(h, sid, { onlyRoute = false, plainOnly = false, mailOnly = false, remind = false } = {}) {
   h.db.exec('BEGIN IMMEDIATE')
   try {
     h.expire(Date.now() / 1000)
-    const busy = h.get("SELECT 1 FROM tasks WHERE owner=? AND state='working'", sid)
-    if (busy) {
-      h.db.exec('COMMIT')
-      return undefined
+    let event = mailOnly ? takeWake(h, sid, false, true) : available(h, sid, onlyRoute, plainOnly)
+    // A notification is not a read receipt. Recover unread mail left by an
+    // interrupted hook/bridge once on the next turn, never in a tool loop.
+    if (!event && remind) {
+      const row = h.get(`SELECT m.id, m.sender FROM deliveries d JOIN messages m ON m.id=d.message
+        WHERE d.recipient=? AND m.priority!='fyi' AND m.sender<>?
+          AND m.id>coalesce((SELECT message FROM mail_reminders WHERE sid=?),0)
+        ORDER BY m.id DESC LIMIT 1`, sid, sid, sid)
+      if (row) {
+        h.run('INSERT OR REPLACE INTO mail_reminders VALUES(?, ?)', sid, row.id)
+        event = { sender: row.sender, task: null, unread: row.id }
+      }
     }
-    const event = available(h, sid, onlyRoute, plainOnly, false)
     h.db.exec('COMMIT')
     return event
   } catch (e) {
     h.db.exec('ROLLBACK')
     throw e
+  }
+}
+
+// Serialize the final mail check with publishing the idle marker. A concurrent
+// sender either reaches Stop or sees the marker and rings the App doorbell.
+export function stopForAntigravity(h, sid, { idle, canContinue }) {
+  h.db.exec('BEGIN IMMEDIATE')
+  try {
+    const ev = canContinue ? takeWake(h, sid, false, true) : undefined
+    if (!ev) {
+      h.run("INSERT INTO lifecycle(sid, kind, at) VALUES(?, 'stop', unixepoch())", sid)
+      h.run(`INSERT INTO native_sessions VALUES(?, 'agy-idle', ?, ?)
+        ON CONFLICT(sid) DO UPDATE SET owner='agy-idle', idle=excluded.idle, pulse=excluded.pulse
+        WHERE owner='agy-idle' OR pulse<unixepoch()-15`, sid, Number(idle), Date.now() / 1000)
+    }
+    h.db.exec('COMMIT')
+    return ev
+  } catch (err) {
+    h.db.exec('ROLLBACK')
+    throw err
   }
 }
 
@@ -144,11 +171,13 @@ function take(h, sid, owner, onlyRoute, plainOnly) {
     owner,
   )
   if (!live) throw new Error('Monitor replaced or session left')
-  if (!live.idle || h.get("SELECT 1 FROM tasks WHERE owner=? AND state='working'", sid)) return
+  if (!live.idle) return
   return available(h, sid, onlyRoute, plainOnly)
 }
 
 function available(h, sid, onlyRoute = false, plainOnly = false, peek = false) {
+  // A lease suppresses further task invitations, never peer communication.
+  if (h.get("SELECT 1 FROM tasks WHERE owner=? AND state='working'", sid)) return takeWake(h, sid, peek, true)
   const direct = takeWake(h, sid, peek)
   if (direct) return direct
 
@@ -220,7 +249,7 @@ export async function monitor(h, sid, signal, notify, owner = randomUUID(), only
   const acquired = h.run(
     `INSERT INTO native_sessions VALUES(?, ?, 1, unixepoch())
      ON CONFLICT(sid) DO UPDATE SET owner=excluded.owner, idle=1, pulse=unixepoch()
-     WHERE pulse<unixepoch()-15`,
+     WHERE pulse<unixepoch()-15 OR owner IN ('agy-idle','codex-wake')`,
     sid,
     owner,
   )
@@ -290,17 +319,15 @@ export function desktopSignal(h, sid) {
   try {
     const idle = h.get(
       `SELECT (SELECT kind FROM lifecycle WHERE sid=? ORDER BY id DESC LIMIT 1) phase
-       FROM sessions WHERE id=? AND active=1 AND host IN ('claude','claude-desktop')
-       AND NOT EXISTS(SELECT 1 FROM tasks WHERE owner=? AND state='working')`,
-      sid,
+       FROM sessions WHERE id=? AND active=1 AND host IN ('claude','claude-desktop')`,
       sid,
       sid,
     )
     let event
     if (idle && ['start', 'stop', 'rearm'].includes(idle.phase)) {
       const live = h.get('SELECT 1 FROM native_sessions WHERE sid=? AND pulse>=unixepoch()-15', sid)
-      if (idle.phase === 'start') event = takeWake(h, sid, false, true)
-      else event = live ? takeWake(h, sid) : available(h, sid)
+      if (idle.phase === 'start' || live) event = takeWake(h, sid, false, true)
+      else event = available(h, sid)
     }
     if (event) {
       h.run('DELETE FROM native_sessions WHERE sid=?', sid)

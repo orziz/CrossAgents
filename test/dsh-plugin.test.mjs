@@ -174,4 +174,17 @@ test('DSH plugin preserves queued wake if followup throws and auto-attaches afte
   await delay(120)
   // Because followup threw, wake MUST remain queued (never lost)
   assert.equal(hub.all("SELECT state FROM wakes WHERE dest=? AND state='queued'", dshSid).length, 1)
+  let attempts = 0
+  lateAgent.followup = async () => {
+    attempts++
+    throw new Error('async delivery failed')
+  }
+  ctx.emit('agent/status', { agent: lateAgent, status: 'idle' })
+  for (let i = 0; i < 30 && !attempts; i++) await delay(30)
+  assert.ok(attempts > 0)
+  assert.equal(hub.get("SELECT count(*) n FROM wakes WHERE dest=? AND state='queued'", dshSid).n, 1)
+  lateAgent.followup = async () => true
+  ctx.emit('agent/status', { agent: lateAgent, status: 'idle' })
+  for (let i = 0; i < 30 && hub.get("SELECT 1 FROM wakes WHERE state='queued'"); i++) await delay(30)
+  assert.equal(hub.get("SELECT count(*) n FROM wakes WHERE dest=? AND state='queued'", dshSid).n, 0)
 })

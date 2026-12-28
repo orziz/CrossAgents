@@ -17,6 +17,8 @@ const help = `ca [--root DIR] [--sid ID | --session KEY] <command>
 Project & Setup:
   init [DIR]                           Initialize .crossagents/hub.sqlite in project
   setup --global [--hosts a,b] [--remove]   Install/remove global opt-in hooks (claude,claude-vscode,agy,codex)
+  setup --global --hosts agy-push [--remove]  Enable/disable the optional Antigravity App idle mail sidecar
+  setup --global --hosts claude-collab [--remove]  Enable/disable Claude Desktop collaboration and new project auto-join
   setup --project [DIR] [--hosts a,b] [--remove]  Install/remove project-local hooks
   setup mcp <host> [DIR]               Print MCP config snippet (gemini-cli|vscode|opencode|claude|agy)
   handoff-context on|off               Toggle automatic project brief on SessionStart
@@ -40,10 +42,12 @@ Worktree Isolation (Git repos):
   worktree merge TASK_ID [--cleanup]   Merge verified task branch back into current branch
   worktree clean TASK_ID [--force]     Remove task worktree and branch
 
-Collaboration (requires --sid, CA_SID, or --session):
+Collaboration (native binding, --sid, CA_SID, or --session):
   brief | leave | inbox [--peek] | watch CURSOR [SECONDS]
   send --all|--to ID[,ID] [--fyi|--urgent] TEXT
   ask ID[,ID] TEXT | reply MSG_ID TEXT | receipts MSG_ID
+  ID can be a unique host (e.g. agy). Send directly even when idle.
+  No wake/gate required. Only inbox without --peek marks mail read.
   offer ROUTE_JSON | withdraw ROUTE_JSON
   post GOAL [--dest SID] [--route ROUTE_JSON] [DEP_ID ...]
   package JSON | task ID | history ID | wake SID [TASK_ID]
@@ -147,20 +151,8 @@ function handleWorktree(rest, root) {
   if (sub === 'create') return print(createWorktree(root, id, { baseRef: flags[0] || 'HEAD' }))
   if (sub === 'diff') return print(diffWorktree(root, id))
   if (sub === 'merge') {
-    const force = flags.includes('--force')
-    const proj = findProjectRoot(root)
-    let hub = !force && proj ? new Hub(proj) : null
-    try {
-      return print(
-        mergeWorktree(root, id, {
-          ffOnly: flags.includes('--ff-only'),
-          cleanup: flags.includes('--cleanup'),
-          hub,
-        }),
-      )
-    } finally {
-      hub?.close()
-    }
+    if (flags.some((f) => !['--ff-only', '--cleanup'].includes(f))) throw new Error('Expected --ff-only or --cleanup')
+    return print(mergeWorktree(root, id, { ffOnly: flags.includes('--ff-only'), cleanup: flags.includes('--cleanup') }))
   }
   if (sub === 'clean') return print(cleanWorktree(root, id, { force: flags.includes('--force') }))
   throw new Error('Unknown worktree command: ' + sub)
@@ -175,13 +167,16 @@ async function main(args) {
     const flag = args.shift()
     if (!args[0]) throw new Error(help)
     if (flag === '--root') explicitRoot = args.shift()
-    else if (flag === '--session') session = args.shift()
+    else if (flag === '--session') {
+      session = args.shift()
+      sid = undefined
+    }
     else sid = args.shift()
   }
 
   const [op, ...rest] = args
   if (op === '--version' || op === '-v') return print(pkgVersion)
-  if (!op || op === '--help' || op === '-h') return print(help)
+  if (!op || op === '--help' || op === '-h' || (rest.length === 1 && ['--help', '-h'].includes(rest[0]))) return print(help)
   if (op === 'setup') return handleSetup(rest, explicitRoot)
   if (op === 'init') {
     const dir = rest[0] || explicitRoot || process.cwd()
@@ -239,15 +234,20 @@ async function main(args) {
       const { serveProvider } = await import('../src/provider.mjs')
       return await serveProvider(hub, op, rest)
     }
-    if (op === 'join') return print(hub.join(x || 'local'))
+    if (op === 'join') {
+      const host = x || process.env.CA_HOST
+      return print(session ? hub.register(host || 'local', session) : hub.nativeSid(host) || hub.join(host || 'local'))
+    }
     if (op === 'run') return await launch(hub, root, x, y, rest.slice(2))
     if (op === 'chat') return await chat(hub, x || 'local')
     if (op === 'signals') return print(hub.all('SELECT * FROM wakes ORDER BY id DESC LIMIT 50'))
     if (op === 'lifecycle') return print(hub.all('SELECT * FROM lifecycle ORDER BY id DESC LIMIT 50'))
     if (op === 'who') return print(hub.snapshot().sessions)
+    const listening = ['wait', 'monitor', 'gate'].includes(op)
+    if (!sid && !session) sid = hub.nativeSid(listening ? x : undefined)
     if (op === 'status' && !sid && !session) return print(hub.snapshot())
 
-    if (op === 'wait' || op === 'monitor' || op === 'gate') {
+    if (listening) {
       const controller = new AbortController()
       const stop = () => controller.abort()
       process.on('SIGINT', stop)
@@ -321,7 +321,10 @@ async function main(args) {
         let routeObj
         const deps = []
         for (let i = 1; i < rest.length; i++) {
-          if (rest[i] === '--dest') dest = rest[++i]
+          if (rest[i] === '--dest') {
+            if (dest !== undefined || !rest[i + 1] || rest[i + 1].startsWith('--')) throw new Error('Expected one --dest SID')
+            dest = rest[++i]
+          }
           else if (rest[i] === '--route') routeObj = JSON.parse(rest[++i])
           else deps.push(Number(rest[i]))
         }
@@ -329,15 +332,27 @@ async function main(args) {
       }
       case 'send': {
         let to
+        let audience = false
         let priority = 'normal'
         const texts = []
         for (let i = 0; i < rest.length; i++) {
-          if (rest[i] === '--all') to = undefined
-          else if (rest[i] === '--to') to = rest[++i].split(',')
-          else if (rest[i] === '--fyi') priority = 'fyi'
+          if (rest[i] === '--') {
+            texts.push(...rest.slice(i + 1))
+            break
+          }
+          if (rest[i] === '--all' || rest[i] === '--to') {
+            if (audience) throw new Error('Use exactly one of --to SID or --all')
+            audience = true
+            if (rest[i] === '--to') {
+              if (!rest[i + 1] || rest[i + 1].startsWith('--')) throw new Error('Expected --to SID')
+              to = rest[++i].split(',')
+            }
+          } else if (rest[i] === '--fyi') priority = 'fyi'
           else if (rest[i] === '--urgent') priority = 'urgent'
+          else if (rest[i].startsWith('--')) throw new Error('Unknown send option: ' + rest[i])
           else texts.push(rest[i])
         }
+        if (!audience) throw new Error('Specify --to SID or --all. No prior wake is required.')
         return call({ ...(to ? { to } : {}), priority, text: texts.join(' ') })
       }
       case 'task':

@@ -12,7 +12,7 @@ import { createWorktree, listWorktrees, diffWorktree, mergeWorktree, cleanWorktr
 const [directory, label] = process.argv.slice(2)
 const host = label || process.env.CA_HOST || 'mcp'
 const targetDir = directory || process.env.CA_ROOT || findProjectRoot(process.cwd()) || process.cwd()
-const root = Hub.init(resolve(targetDir), { autoBrief: true })
+const root = findProjectRoot(targetDir) || Hub.init(resolve(targetDir), { autoBrief: true })
 
 const PROTOCOLS = new Set(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'])
 const DEFAULT_PROTOCOL = '2025-06-18'
@@ -34,8 +34,8 @@ const TOOLS = [
   { name: 'brief', description: 'Refresh project task IDs, states, and ownership without consuming messages.', inputSchema: schema() },
   { name: 'status', description: 'Get active sessions, offers, and tasks on the board.', inputSchema: schema() },
   { name: 'task', description: 'Read a single task by ID.', inputSchema: schema({ task: int }, ['task']) },
-  { name: 'send', description: 'Send a message to session IDs in `to` (omit `to` to broadcast).', inputSchema: schema({ text: str, to: { type: 'array', items: str }, priority: { type: 'string', enum: ['fyi', 'normal', 'urgent'] } }, ['text']) },
-  { name: 'ask', description: 'Send a direct message and queue a wake signal.', inputSchema: schema({ to: { type: 'array', items: str }, text: str }, ['to', 'text']) },
+  { name: 'send', description: 'Direct mail to session IDs or a unique host such as agy. No prior wake needed, even when idle. Omit to only for broadcast.', inputSchema: schema({ text: str, to: { type: 'array', items: str }, priority: { type: 'string', enum: ['fyi', 'normal', 'urgent'] } }, ['text']) },
+  { name: 'ask', description: 'Send urgent direct mail. Notification is automatic. Use receipts to check read/reply state.', inputSchema: schema({ to: { type: 'array', items: str }, text: str }, ['to', 'text']) },
   { name: 'inbox', description: 'Read unread messages (set peek:true to inspect without consuming).', inputSchema: schema({ peek: bool }) },
   { name: 'reply', description: 'Reply once to a received message.', inputSchema: schema({ message: int, text: str }, ['message', 'text']) },
   { name: 'receipts', description: 'Check delivery and reply receipts for a message you sent.', inputSchema: schema({ message: int }, ['message']) },
@@ -51,7 +51,7 @@ const TOOLS = [
   { name: 'adopt', description: 'Adopt coordination after the previous coordinator left.', inputSchema: schema({ task: int, reason: str }, ['task', 'reason']) },
   { name: 'resume', description: 'Reopen a held task after reconciling prior effects.', inputSchema: schema({ task: int, reason: str }, ['task', 'reason']) },
   { name: 'history', description: 'Read audit event timeline for a task.', inputSchema: schema({ task: int }, ['task']) },
-  { name: 'wake', description: 'Queue an explicit wake signal for an active session.', inputSchema: schema({ dest: str, task: int }, ['dest']) },
+  { name: 'wake', description: 'Queue a standalone signal. Unnecessary before or after send, ask or reply.', inputSchema: schema({ dest: str, task: int }, ['dest']) },
   { name: 'wait', description: 'Wait for a directed wake signal.', inputSchema: schema({ timeout: { type: 'integer', minimum: 1, maximum: 86400 } }) },
   { name: 'gate', description: 'One-shot wait for wake, review, or eligible open task.', inputSchema: schema({ timeout: { type: 'integer', minimum: 1, maximum: 86400 }, onlyRoute: bool }) },
   { name: 'watch', description: 'Wait for board event cursor change.', inputSchema: schema({ cursor: { type: 'integer', minimum: 0 }, timeout: { type: 'integer', minimum: 0, maximum: 60 } }, ['cursor']) },
@@ -60,9 +60,10 @@ const TOOLS = [
 
 const TOOL_NAMES = new Set(TOOLS.map((t) => t.name))
 const hub = new Hub(root)
+const native = hub.nativeSid(label || process.env.CA_HOST)
 let sid
 try {
-  sid = hub.join(host)
+  sid = native || hub.join(host)
 } catch (err) {
   try {
     hub.close()
@@ -77,7 +78,7 @@ const shutdown = (leave) => {
   if (closed) return
   closed = true
   for (const controller of waits.values()) controller.abort()
-  if (leave) {
+  if (leave && !native) {
     try {
       hub.call(sid, 'leave')
     } catch {}
@@ -145,6 +146,9 @@ const handle = async (line) => {
       } else if (params.name === 'wake') {
         value = wake(hub, sid, args.dest, args.task)
       } else if (params.name === 'worktree') {
+        if (!['list', 'create', 'diff', 'merge', 'clean'].includes(args.action)) throw new Error('Invalid worktree action')
+        if (args.action !== 'list' && (!Number.isSafeInteger(args.task) || args.task <= 0)) throw new Error('Expected task ID')
+        if (['force', 'cleanup'].some((k) => args[k] !== undefined && typeof args[k] !== 'boolean')) throw new Error('Expected boolean flags')
         if (args.action === 'list') value = listWorktrees(root)
         else if (args.action === 'create') value = createWorktree(root, args.task, { baseRef: args.baseRef || 'HEAD' })
         else if (args.action === 'diff') value = diffWorktree(root, args.task)

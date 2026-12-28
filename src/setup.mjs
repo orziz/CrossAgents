@@ -1,17 +1,19 @@
 // Idempotent, non-destructive setup for global or project-local hooks and MCP configs.
-import { existsSync, mkdirSync, readFileSync, writeFileSync, realpathSync, renameSync, statSync, chmodSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync, realpathSync, renameSync, statSync, chmodSync, unlinkSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { Hub } from './hub.mjs'
 import { bell } from './standby.mjs'
+import { sidecarPath } from './agy-sidecar.mjs'
+import { collaborationEnabled, setupClaudeCollaboration } from './claude-collaboration.mjs'
 
 const srcDir = dirname(fileURLToPath(import.meta.url))
 const hookScript = resolve(srcDir, 'hook.mjs')
 const mcpScript = resolve(srcDir, '..', 'bin', 'ca-mcp.mjs')
 const quote = (s) => "'" + s.replaceAll("'", "'\\''") + "'"
 const isCaCommand = (cmd) =>
-  typeof cmd === 'string' && /[\\/]crossagents[\\/](?:src[\\/])?hook\.mjs/i.test(cmd)
+  typeof cmd === 'string' && (cmd.includes(quote(hookScript)) || /[\\/]crossagents[\\/](?:src[\\/])?hook\.mjs/i.test(cmd))
 
 function hookCmd(host, phase, projectRoot = null) {
   const parts = [process.execPath, hookScript, host, phase]
@@ -34,7 +36,7 @@ function writeJsonAtomic(path, obj, defaultMode = 0o600) {
   mkdirSync(dirname(path), { recursive: true })
   const mode = existsSync(path) ? statSync(path).mode & 0o777 : defaultMode
   const tmp = `${path}.tmp.${process.pid}`
-  writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', { mode })
+  writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', { mode, flag: 'wx' })
   chmodSync(tmp, mode)
   renameSync(tmp, path)
 }
@@ -106,9 +108,16 @@ function buildAgyHooks(projectRoot) {
 
 function mergeGroupedHooksFile(path, desiredHooks, { remove = false } = {}) {
   const doc = readJsonOrEmpty(path)
+  if (doc.hooks !== undefined && (!doc.hooks || typeof doc.hooks !== 'object' || Array.isArray(doc.hooks))) {
+    throw new Error('Unrecognized hooks structure in ' + path)
+  }
   const hooks = doc.hooks && typeof doc.hooks === 'object' ? { ...doc.hooks } : {}
   const allEvents = new Set([...Object.keys(hooks), ...Object.keys(desiredHooks)])
   for (const ev of allEvents) {
+    if (hooks[ev] !== undefined && !Array.isArray(hooks[ev])) {
+      if (!Object.hasOwn(desiredHooks, ev)) continue
+      throw new Error('Expected a hook list for ' + ev + ' in ' + path)
+    }
     const cleaned = stripCaFromGroupList(hooks[ev])
     const merged = remove ? cleaned : [...cleaned, ...(desiredHooks[ev] || [])]
     if (merged.length) hooks[ev] = merged
@@ -118,6 +127,34 @@ function mergeGroupedHooksFile(path, desiredHooks, { remove = false } = {}) {
   else delete doc.hooks
   writeJsonAtomic(path, doc)
   return path
+}
+
+// Explicit opt-in. The App owns the process and grants no new agent permissions.
+function setupAgyPush(home, remove) {
+  const file = sidecarPath(home)
+  const settings = join(home, '.gemini', 'config', 'config.json')
+  const script = join(srcDir, 'agy-sidecar.mjs')
+  const manifest = readJsonOrEmpty(file)
+  if (existsSync(file) && manifest.args?.[0] !== script) throw new Error('Unrecognized existing sidecar at ' + file)
+  if (remove && !existsSync(file)) return []
+  const cfg = readJsonOrEmpty(settings)
+  cfg.sidecars ??= {}
+  const previous = cfg.sidecars.crossagents
+  if (typeof cfg.sidecars !== 'object' || Array.isArray(cfg.sidecars) ||
+      (previous !== undefined && (!previous || typeof previous !== 'object' || Array.isArray(previous)))) {
+    throw new Error('Unrecognized sidecar settings in ' + settings)
+  }
+  if (!remove) {
+    writeJsonAtomic(file, {
+      display_name: 'CrossAgents',
+      description: 'Notify existing Antigravity App sessions about local CrossAgents mail.',
+      command: process.execPath, args: [script], restart_policy: 'on-failure',
+    })
+  }
+  cfg.sidecars.crossagents = { ...previous, enabled: !remove }
+  writeJsonAtomic(settings, cfg)
+  if (remove) unlinkSync(file)
+  return [file, settings]
 }
 
 function mergeAgyHooksFile(path, desiredHook, { remove = false } = {}) {
@@ -138,6 +175,7 @@ export function setupHooks({
   const updated = []
   let absProject = null
   if (!global) {
+    if (hosts.includes('claude-collab')) throw new Error('claude-collab is a personal rule. Use --global.')
     absProject = realpathSync(resolve(projectRoot || process.cwd()))
     if (!remove) Hub.init(absProject, { autoBrief: true })
   }
@@ -156,6 +194,11 @@ export function setupHooks({
         const vsTarget = join(home, '.claude-vscode', 'settings.json')
         addTarget(vsTarget, (p) => mergeGroupedHooksFile(p, buildClaudeHooks(null), { remove }))
       }
+      if (global && remove && collaborationEnabled(home)) {
+        updated.push(...setupClaudeCollaboration(home, true))
+      }
+    } else if (host === 'claude-collab') {
+      updated.push(...setupClaudeCollaboration(home, remove))
     } else if (host === 'claude-vscode') {
       if (!global) throw new Error('claude-vscode uses ~/.claude-vscode/settings.json; pass --global')
       const vsTarget = join(home, '.claude-vscode', 'settings.json')
@@ -166,6 +209,10 @@ export function setupHooks({
     } else if (host === 'agy') {
       const target = global ? join(home, '.gemini', 'config', 'hooks.json') : join(absProject, '.agents', 'hooks.json')
       addTarget(target, (p) => mergeAgyHooksFile(p, buildAgyHooks(global ? null : absProject), { remove }))
+      if (global && remove && existsSync(sidecarPath(home))) updated.push(...setupAgyPush(home, true))
+    } else if (host === 'agy-push') {
+      if (!global) throw new Error('agy-push is an Antigravity App sidecar. Use --global.')
+      updated.push(...setupAgyPush(home, remove))
     } else {
       throw new Error('Unknown host for setup: ' + host)
     }

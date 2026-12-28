@@ -13,14 +13,33 @@ export function setup(hub) {
       sid TEXT PRIMARY KEY, state TEXT, heartbeat REAL, until REAL
     );
     CREATE TABLE IF NOT EXISTS wakes(
-      id INTEGER PRIMARY KEY, dest TEXT, sender TEXT, task INTEGER, state TEXT, at REAL
+      id INTEGER PRIMARY KEY, dest TEXT, sender TEXT, task INTEGER, state TEXT, at REAL, message INTEGER
     );
     CREATE INDEX IF NOT EXISTS wake_queue ON wakes(dest, state, id);
   `)
+  // Older hubs used task=NULL for both a manual nudge and mail. Only associate
+  // outstanding signals with mail if that sender still has unread deliveries.
+  if (!hub.get("SELECT 1 FROM pragma_table_info('wakes') WHERE name='message'")) {
+    hub.db.exec('BEGIN IMMEDIATE')
+    try {
+      if (!hub.get("SELECT 1 FROM pragma_table_info('wakes') WHERE name='message'")) {
+        hub.db.exec(`ALTER TABLE wakes ADD COLUMN message INTEGER;
+          UPDATE wakes SET message=(
+            SELECT max(m.id) FROM deliveries d JOIN messages m ON d.message=m.id
+            WHERE d.recipient=wakes.dest AND m.sender=wakes.sender AND m.priority!='fyi'
+          ) WHERE task IS NULL AND state='queued'`)
+      }
+      hub.db.exec('COMMIT')
+    } catch (err) {
+      hub.db.exec('ROLLBACK')
+      throw err
+    }
+  }
 }
 
 export function wake(hub, sid, dest, task) {
   hub.call(sid, 'status')
+  dest = hub.recipient(sid, dest)
   if (
     task !== undefined &&
     (!Number.isSafeInteger(task) || !hub.get('SELECT 1 FROM tasks WHERE id=?', task))
@@ -130,7 +149,8 @@ export function signalDesktop(h, targets) {
       !targets.some((id) =>
         h.get(
           `SELECT 1 FROM sessions s JOIN bindings b ON b.sid=s.id
-           WHERE s.id=? AND s.active=1 AND s.host IN ('claude','claude-desktop','dsh')
+           WHERE s.id=? AND s.active=1 AND (s.host IN ('claude','claude-desktop','dsh')
+             OR (s.host='agy' AND EXISTS (SELECT 1 FROM native_sessions WHERE sid=s.id AND owner='agy-idle' AND idle=1)))
            AND EXISTS(SELECT 1 FROM wakes WHERE dest=s.id AND state='queued')`,
           id,
         ),
